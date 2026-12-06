@@ -35,12 +35,12 @@ To install manually, copy this folder into `data/<your-user>/extensions/` (for e
 
 Open **Extensions → Image Archiver**.
 
-| Setting | Default | What it does |
-| --- | --- | --- |
-| Archive automatically when a chat is opened | On | Archives the open chat every time it loads. |
-| Archive images in new / edited messages | On | Archives images that appear in new or edited messages. |
-| Also rewrite the character card's greetings & creator notes automatically | Off | Changes the card file itself when a chat is opened. |
-| Include bare links ending in .png/.jpg/.gif/… | On | Also archives plain image links that aren't embeds. |
+| Setting | What it does |
+| --- | --- |
+| Archive automatically when a chat is opened | Archives the open chat every time it loads. |
+| Archive images in new / edited messages | Archives images that appear in new or edited messages. |
+| Also rewrite the character card's greetings & creator notes automatically | Changes the card file itself when a chat is opened. |
+| Include bare links ending in .png/.jpg/.gif/… | Also archives plain image links that aren't embeds. |
 
 **Buttons:**
 
