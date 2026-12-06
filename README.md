@@ -4,6 +4,8 @@ A SillyTavern extension that keeps the images in your chats working after the or
 
 Many character cards embed images from file hosts such as catbox.moe, imgchest, imagedelivery.net or charhub. Those links often stop working, and the chat is left showing broken images. Image Archiver downloads every embedded image to your own SillyTavern folder and points the chat at the local copy, so you keep an archived version on your device.
 
+This WILL overwrite the link on your chats, so if you don't want to lose them you must back them up.
+
 ## Features
 
 - **Automatic:** archives the images whenever you open a chat, and after new or edited messages. It waits until a reply has finished streaming.
