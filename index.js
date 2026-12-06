@@ -15,9 +15,9 @@ const MODULE = 'image_archiver';
 const LOG = '[Image Archiver]';
 
 const DEFAULTS = Object.freeze({
-    autoArchiveChats: true,
-    autoArchiveNewMessages: true,
-    autoArchiveCard: false,
+    autoArchiveChats: false,
+    autoArchiveNewMessages: false,
+    autoArchiveCard: true,
     bareLinks: true,
     /** @type {Record<string, string>} remote URL -> local path */
     cache: {},
