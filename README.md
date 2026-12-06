@@ -4,11 +4,11 @@ A SillyTavern extension that keeps the images in your chats working after the or
 
 Many character cards embed images from file hosts such as catbox.moe, imgchest, imagedelivery.net or charhub. Those links often stop working, and the chat is left showing broken images. Image Archiver downloads every embedded image to your own SillyTavern folder and points the chat at the local copy, so you keep an archived version on your device.
 
-This WILL overwrite the link on your chats, so if you don't want to lose them you must back them up.
+This WILL overwrite the links in your chat/character card, so if you don't want to lose them, you must back them up first.
 
 ## Features
 
-- **Automatic:** archives the images whenever you open a chat, and after new or edited messages. It waits until a reply has finished streaming.
+- **Automatic (Optional):** archives the images whenever you open a chat, and after new or edited messages. It waits until a reply has finished streaming.
 - **Finds images in any common form:**
   - Markdown embeds: `![](https://...)`
   - HTML tags: `<img src="...">`, `<video poster="...">`, `<source src="...">`
@@ -63,16 +63,39 @@ The command returns the number of images archived.
 Images are saved to:
 
 ```
-data/<your-user>/user/images/<character name>/
+data/<your-user>/user/images/<character folder name>/
 ```
 
-For example, `https://files.catbox.moe/05a4rd.png` becomes:
+The folder name is the character's name cut down to plain letters, digits, `_` and `-`:
+
+| Character name | Folder |
+| --- | --- |
+| `Image Tests` | `Image_Tests` |
+| `Dr. J.R. Test` | `Dr_J_R_Test` |
+| `Wait... what` | `Wait_what` |
+| `✦ 「Dr.」 ¿Who?¡! \|\| [x] (y) 😀` | `Dr_Who_x_y` |
+| `Élise-Chan_01` | `Elise-Chan_01` |
+| `✦✦✦ 😀` (nothing usable left) | `character_1e1d1208` (a fixed code based on the name) |
+
+This matters because card creators often put symbols in names for decoration, and some of them break links. For example, SillyTavern's text formatting turns `...` into `…` even inside image paths, so a folder named `Wait... what` could never be shown. Windows-reserved names such as `CON` or `NUL` get a `_` added.
+
+For example, `https://files.catbox.moe/05a4rd.png` in a character card named "Image Tests" becomes:
 
 ```
-![](/user/images/Image%20Tests/05a4rd_042ed31c82.png)
+![](/user/images/Image_Tests/05a4rd_042ed31c82.png)
 ```
 
 Back up this folder together with your chats. The chats now point at these files.
+
+### Repairing older links
+
+Older versions of the extension used the raw character name as the folder name. Each run also checks the local image links already in the chat or card. When a link points into an unsafe folder or at a missing file, the extension fixes it in this order:
+
+1. It copies the file into the safe folder.
+2. If the file isn't where the link points, it looks for a file with the same name in your other image folders.
+3. As a last resort, it downloads the image again from the original address, if the extension still remembers it.
+
+Then it rewrites the link. The old files are left where they are; you can delete those folders yourself once everything displays.
 
 ## Limitations
 
