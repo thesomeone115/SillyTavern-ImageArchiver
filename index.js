@@ -15,9 +15,9 @@ const MODULE = 'image_archiver';
 const LOG = '[Image Archiver]';
 
 const DEFAULTS = Object.freeze({
-    autoArchiveChats: false,
-    autoArchiveNewMessages: false,
-    autoArchiveCard: true,
+    autoArchiveChats: true,
+    autoArchiveNewMessages: true,
+    autoArchiveCard: false,
     bareLinks: true,
     /** @type {Record<string, string>} remote URL -> local path */
     cache: {},
@@ -147,6 +147,35 @@ function makeFileName(url) {
     return `${base || 'image'}_${hash(url).slice(0, 10)}`;
 }
 
+/**
+ * Turns a character name into a folder name that is safe on every OS and in every URL.
+ * Dots, spaces, %, #, accents and other special characters become "_",
+ * e.g. "Dr. J.R. Test" -> "Dr_J_R_Test", "100% Girl" -> "100_Girl", "Élise" -> "Elise".
+ * Names with no usable letters (e.g. only Japanese) get a stable hash so they stay separate.
+ */
+function safeFolderName(name) {
+    const original = String(name ?? '').trim();
+    const ascii = original.normalize('NFKD').replace(/[̀-ͯ]/g, '');
+    const slug = ascii.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/_+/g, '_').replace(/^[_-]+|[_-]+$/g, '').slice(0, 60);
+    if (!slug) {
+        return original ? `character_${hash(original).slice(0, 8)}` : 'image-archive';
+    }
+    // Windows reserved device names can't be folder names
+    if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(slug)) {
+        return `${slug}_`;
+    }
+    return slug;
+}
+
+/** True for "/user/images/<safe folder>/<file>" paths made by this version. */
+function isSafeLocalPath(localPath) {
+    const rest = String(localPath).replace(/^\//, '').split('/').slice(2);
+    if (rest.length !== 2) return false;
+    let folder;
+    try { folder = decodeURIComponent(rest[0]); } catch { return false; }
+    return folder === safeFolderName(folder);
+}
+
 /** Percent-encode each path segment so spaces/parentheses don't break Markdown. */
 function encodeLocalPath(path) {
     return path.split('/').map(seg => encodeURIComponent(seg).replace(/[()'!*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())).join('/');
@@ -179,7 +208,7 @@ function bytesToBase64(bytes) {
 async function archiveUrl(url, folder) {
     const s = settings();
     const cached = s.cache[url];
-    if (cached && await localFileExists(cached)) {
+    if (cached && isSafeLocalPath(cached) && await localFileExists(cached)) {
         return cached;
     }
 
@@ -201,24 +230,32 @@ async function archiveUrl(url, folder) {
         throw new Error(`not a supported image/video (${res.headers.get('content-type') || 'unknown type'})`);
     }
 
+    const local = await saveBytes(bytes, format, folder, makeFileName(url));
+    s.cache[url] = local;
+    ctx().saveSettingsDebounced();
+    return local;
+}
+
+/**
+ * Stores file bytes in user/images/<safe folder>/<fileName>.<format>.
+ * @returns {Promise<string>} encoded local path
+ */
+async function saveBytes(bytes, format, folder, fileName) {
     const upload = await fetch('/api/images/upload', {
         method: 'POST',
-        headers: getRequestHeaders(),
+        headers: ctx().getRequestHeaders(),
         body: JSON.stringify({
             image: bytesToBase64(bytes),
             format,
-            ch_name: folder,
-            filename: makeFileName(url),
+            ch_name: safeFolderName(folder),
+            filename: fileName,
         }),
     });
     if (!upload.ok) {
         throw new Error(`saving failed (HTTP ${upload.status})`);
     }
     const { path } = await upload.json();
-    const local = encodeLocalPath(path);
-    s.cache[url] = local;
-    ctx().saveSettingsDebounced();
-    return local;
+    return encodeLocalPath(path);
 }
 
 /**
@@ -252,6 +289,130 @@ async function archiveUrls(urlToFolder, { retryFailed = false, onProgress } = {}
     };
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, total) }, worker));
     return { map, failed };
+}
+
+// ---------------------------------------------------------------------------
+// Repairing local links that no longer resolve
+// ---------------------------------------------------------------------------
+
+// A local image link: "/user/images/..." or "user/images/..." that isn't part of a remote URL
+const LOCAL_LINK = /(?<=^|[\s("'=])\/?user\/images\/[^\s"'<>()[\]`]+/g;
+
+function safeDecode(value) {
+    try { return decodeURIComponent(value); } catch { return value; }
+}
+
+/** filename -> folder for everything in user/images, built once per repair run. */
+async function buildImageIndex() {
+    const { getRequestHeaders } = ctx();
+    const index = new Map();
+    const res = await fetch('/api/images/folders', { method: 'POST', headers: getRequestHeaders() });
+    if (!res.ok) return index;
+    const folders = await res.json();
+    for (const folder of folders) {
+        const list = await fetch('/api/images/list', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ folder, type: 0b111 }),
+        });
+        if (!list.ok) continue;
+        for (const file of await list.json()) {
+            const name = typeof file === 'string' ? file : file?.name;
+            if (name && !index.has(name)) index.set(name, folder);
+        }
+    }
+    return index;
+}
+
+/**
+ * Finds local image links that are broken or stored in a folder with an unsafe name, and moves
+ * them into a safe folder. SillyTavern's text formatting rewrites "..." to "…" (and similar), so a
+ * link into a folder like "Wait... what" points to a file that exists but can't be shown.
+ *
+ * For each such link the working file is found by, in order:
+ *   1. the same file already present in the safe folder,
+ *   2. copying the file from where the link points (it usually still exists on disk),
+ *   3. the same file name found in any other images folder,
+ *   4. downloading it again from the original address remembered in the cache.
+ * @param {string[]} texts
+ * @param {string} fallbackFolder folder used when a link has no folder of its own
+ * @returns {Promise<Map<string,string>>} old link -> new link
+ */
+async function repairLocalLinks(texts, fallbackFolder) {
+    const repair = new Map();
+    const links = new Set();
+    for (const text of texts) {
+        if (typeof text !== 'string' || !text.includes('user/images/')) continue;
+        for (const match of text.matchAll(LOCAL_LINK)) links.add(match[0]);
+    }
+    if (!links.size) return repair;
+
+    const s = settings();
+    let index = null;
+
+    /** Copies an existing local file into the safe folder. */
+    const copyInto = async (sourcePath, folder, fileName) => {
+        const res = await fetch(sourcePath, { cache: 'no-store' });
+        if (!res.ok) return null;
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const format = sniffFormat(bytes);
+        if (!format) return null;
+        const baseName = fileName.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || `image_${hash(sourcePath).slice(0, 10)}`;
+        return saveBytes(bytes, format, folder, baseName);
+    };
+
+    for (const link of links) {
+        const absolute = link.startsWith('/') ? link : `/${link}`;
+        const rest = absolute.split('/').slice(3); // after "", "user", "images"
+        const hasFolder = rest.length >= 2;
+        const folderName = hasFolder ? safeDecode(rest.slice(0, -1).join('/')) : fallbackFolder;
+        const fileName = safeDecode(rest[rest.length - 1] ?? '');
+        const safeFolder = safeFolderName(folderName);
+        const folderIsSafe = hasFolder && rest.length === 2 && safeDecode(rest[0]) === safeFolder;
+
+        if (!fileName) continue;
+        if ((folderIsSafe || !hasFolder) && await localFileExists(absolute)) continue;
+
+        let fixed = null;
+        try {
+            // 1) Already moved before
+            const candidate = encodeLocalPath(`/user/images/${safeFolder}/${fileName}`);
+            if (candidate !== absolute && await localFileExists(candidate)) fixed = candidate;
+
+            // 2) Copy it from where the link points
+            if (!fixed) fixed = await copyInto(absolute, folderName, fileName);
+
+            // 3) Same file name in another folder
+            if (!fixed) {
+                index ??= await buildImageIndex();
+                const foundIn = index.get(fileName);
+                if (foundIn) fixed = await copyInto(encodeLocalPath(`/user/images/${foundIn}/${fileName}`), folderName, fileName);
+            }
+
+            // 4) Download again from the original address
+            if (!fixed) {
+                const remote = Object.keys(s.cache).find(url => s.cache[url] === absolute || s.cache[url] === link);
+                if (remote) {
+                    delete s.cache[remote];
+                    fixed = await archiveUrl(remote, folderName);
+                }
+            }
+        } catch (error) {
+            console.warn(LOG, 'Could not repair', link, '-', error?.message || error);
+        }
+
+        if (fixed && fixed !== link) {
+            repair.set(link, fixed);
+            // Point remembered downloads at the new location too
+            for (const [url, local] of Object.entries(s.cache)) {
+                if (local === absolute || local === link) s.cache[url] = fixed;
+            }
+            ctx().saveSettingsDebounced();
+        } else if (!fixed) {
+            console.warn(LOG, 'Local image is missing and its original address is unknown:', link);
+        }
+    }
+    return repair;
 }
 
 // ---------------------------------------------------------------------------
@@ -305,6 +466,27 @@ function collectFromMessages(messages, fallbackFolder) {
     return urlToFolder;
 }
 
+/**
+ * Downloads remote images and repairs broken local links for a list of messages.
+ * Fills result.found / archived / repaired / failed and returns old text -> new text map.
+ */
+async function processMessages(messages, fallbackFolder, result, { retryFailed, onProgress }) {
+    const urlToFolder = collectFromMessages(messages, fallbackFolder);
+    result.found = urlToFolder.size;
+    const map = new Map();
+    if (urlToFolder.size) {
+        const archived = await archiveUrls(urlToFolder, { retryFailed, onProgress });
+        result.failed = archived.failed;
+        result.archived = archived.map.size;
+        for (const [k, v] of archived.map) map.set(k, v);
+    }
+    const texts = messages.filter(m => m && typeof m === 'object').flatMap(messageTexts);
+    const repaired = await repairLocalLinks(texts, fallbackFolder);
+    result.repaired = repaired.size;
+    for (const [k, v] of repaired) map.set(k, v);
+    return map;
+}
+
 function currentFolderName() {
     const c = ctx();
     if (c.groupId) {
@@ -320,16 +502,10 @@ function currentFolderName() {
 async function archiveCurrentChat({ retryFailed = false, onProgress } = {}) {
     const c = ctx();
     const chatId = c.getCurrentChatId();
-    const result = { found: 0, archived: 0, failed: [], messages: 0 };
+    const result = { found: 0, archived: 0, repaired: 0, failed: [], messages: 0 };
     if (!chatId || !Array.isArray(c.chat) || !c.chat.length) return result;
 
-    const urlToFolder = collectFromMessages(c.chat, currentFolderName());
-    result.found = urlToFolder.size;
-    if (!urlToFolder.size) return result;
-
-    const { map, failed } = await archiveUrls(urlToFolder, { retryFailed, onProgress });
-    result.failed = failed;
-    result.archived = map.size;
+    const map = await processMessages(c.chat, currentFolderName(), result, { retryFailed, onProgress });
     if (!map.size) return result;
 
     // The user may have switched chats while we were downloading
@@ -356,7 +532,7 @@ async function archiveCurrentChat({ retryFailed = false, onProgress } = {}) {
 /** Archives images in the greetings and creator notes of a character card. */
 async function archiveCharacterCard(chid, { retryFailed = false, onProgress } = {}) {
     const c = ctx();
-    const result = { found: 0, archived: 0, failed: [], fields: 0 };
+    const result = { found: 0, archived: 0, repaired: 0, failed: [], fields: 0 };
     if (chid === undefined || chid === null || !c.characters[chid]) return result;
 
     await c.unshallowCharacter(chid);
@@ -368,16 +544,23 @@ async function archiveCharacterCard(chid, { retryFailed = false, onProgress } = 
         alternate_greetings: [...(char.data?.alternate_greetings ?? [])],
         creator_notes: char.data?.creator_notes ?? char.creatorcomment ?? '',
     };
+    const allTexts = [fields.first_mes, ...fields.alternate_greetings, fields.creator_notes];
     const urlToFolder = new Map();
-    for (const text of [fields.first_mes, ...fields.alternate_greetings, fields.creator_notes]) {
+    for (const text of allTexts) {
         for (const url of extractUrls(text)) urlToFolder.set(url, folder);
     }
     result.found = urlToFolder.size;
-    if (!urlToFolder.size) return result;
 
-    const { map, failed } = await archiveUrls(urlToFolder, { retryFailed, onProgress });
-    result.failed = failed;
-    result.archived = map.size;
+    const map = new Map();
+    if (urlToFolder.size) {
+        const archived = await archiveUrls(urlToFolder, { retryFailed, onProgress });
+        result.failed = archived.failed;
+        result.archived = archived.map.size;
+        for (const [k, v] of archived.map) map.set(k, v);
+    }
+    const repaired = await repairLocalLinks(allTexts, folder);
+    result.repaired = repaired.size;
+    for (const [k, v] of repaired) map.set(k, v);
     if (!map.size) return result;
 
     const next = {
@@ -419,7 +602,7 @@ async function archiveCharacterCard(chid, { retryFailed = false, onProgress } = 
 async function archiveAllCharacterChats(chid, { retryFailed = false, onProgress } = {}) {
     const c = ctx();
     const char = c.characters[chid];
-    const result = { chats: 0, found: 0, archived: 0, failed: [], messages: 0 };
+    const result = { chats: 0, found: 0, archived: 0, repaired: 0, failed: [], messages: 0 };
     if (!char) return result;
 
     const listRes = await fetch('/api/characters/chats', {
@@ -448,6 +631,7 @@ async function archiveAllCharacterChats(chid, { retryFailed = false, onProgress 
         result.found += r.found;
         result.archived += r.archived;
         result.messages += r.messages;
+        result.repaired += r.repaired ?? 0;
         for (const f of r.failed) {
             if (!failedUrls.has(f.url)) { failedUrls.add(f.url); result.failed.push(f); }
         }
@@ -459,7 +643,7 @@ async function archiveAllCharacterChats(chid, { retryFailed = false, onProgress 
 
 async function archiveChatFile(char, fileId, { retryFailed, onProgress }) {
     const c = ctx();
-    const result = { found: 0, archived: 0, failed: [], messages: 0 };
+    const result = { found: 0, archived: 0, repaired: 0, failed: [], messages: 0 };
     const getRes = await fetch('/api/chats/get', {
         method: 'POST',
         headers: c.getRequestHeaders(),
@@ -470,13 +654,7 @@ async function archiveChatFile(char, fileId, { retryFailed, onProgress }) {
     if (!Array.isArray(data) || data.length < 2) return result;
 
     const messages = data.slice(1);
-    const urlToFolder = collectFromMessages(messages, char.name);
-    result.found = urlToFolder.size;
-    if (!urlToFolder.size) return result;
-
-    const { map, failed } = await archiveUrls(urlToFolder, { retryFailed, onProgress });
-    result.failed = failed;
-    result.archived = map.size;
+    const map = await processMessages(messages, char.name, result, { retryFailed, onProgress });
     if (!map.size) return result;
 
     for (const msg of messages) {
@@ -502,8 +680,9 @@ function setStatus(text) {
 }
 
 function describe(r, what) {
-    if (!r.found) return `No remote images found in ${what}.`;
+    if (!r.found && !r.repaired) return `No remote images found in ${what}.`;
     let text = `${what}: ${r.archived}/${r.found} image(s) archived locally`;
+    if (r.repaired) text += `, ${r.repaired} local link(s) repaired`;
     if (r.messages !== undefined) text += `, ${r.messages} message(s) updated`;
     if (r.fields !== undefined) text += `, ${r.fields} field(s) updated`;
     if (r.failed.length) text += `. ${r.failed.length} failed (dead or not an image)`;
