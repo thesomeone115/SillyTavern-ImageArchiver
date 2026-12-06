@@ -39,7 +39,7 @@ Open **Extensions → Image Archiver**.
 | --- | --- |
 | Archive automatically when a chat is opened | Archives the open chat every time it loads. |
 | Archive images in new / edited messages | Archives images that appear in new or edited messages. |
-| Also rewrite the character card's greetings & creator notes automatically | Changes the card file itself when a chat is opened. |
+| Also rewrite the character card's greetings & creator notes automatically | Changes the card definitions themselves. |
 | Include bare links ending in .png/.jpg/.gif/… | Also archives plain image links that aren't embeds. |
 
 **Buttons:**
