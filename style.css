@@ -1,0 +1,27 @@
+.image-archiver-settings .inline-drawer-content {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.image-archiver-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.image-archiver-buttons .menu_button {
+    width: auto;
+    padding: 4px 10px;
+    white-space: nowrap;
+}
+
+.image-archiver-buttons .menu_button.image-archiver-disabled {
+    opacity: 0.5;
+    pointer-events: none;
+}
+
+.image-archiver-status {
+    opacity: 0.8;
+    word-break: break-word;
+}
